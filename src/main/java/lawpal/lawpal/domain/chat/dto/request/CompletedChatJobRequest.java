@@ -1,8 +1,11 @@
 package lawpal.lawpal.domain.chat.dto.request;
 
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import java.util.UUID;
 
 public record CompletedChatJobRequest(
-        @NotBlank String answer
+        @NotBlank String answer,
+        @NotNull UUID attemptId
 ) {
 }

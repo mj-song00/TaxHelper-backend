@@ -62,6 +62,17 @@ public class ChatJob extends Timestamped {
     @Column
     private LocalDateTime completedAt;
 
+    // Nullable for rows created before lease ownership was introduced.
+    @Column
+    private UUID attemptId;
+
+    @Column
+    private LocalDateTime leaseExpiresAt;
+
+    @Builder.Default
+    @Column(nullable = false, columnDefinition = "integer default 0")
+    private int attemptCount = 0;
+
     public void updatePreparedData(String context, String sources) {
         this.context = context;
         this.sources = sources;

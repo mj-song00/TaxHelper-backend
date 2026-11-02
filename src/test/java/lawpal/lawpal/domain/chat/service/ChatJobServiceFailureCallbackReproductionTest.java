@@ -9,6 +9,7 @@ import lawpal.lawpal.domain.chat.entity.ChatJob;
 import lawpal.lawpal.domain.chat.enums.ChatJobStatus;
 import lawpal.lawpal.domain.chat.repository.ChatJobRepository;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -36,6 +37,10 @@ import static lawpal.lawpal.common.exception.ExceptionEnum.*;
 @ExtendWith(MockitoExtension.class)
 class ChatJobServiceFailureCallbackReproductionTest {
     @Mock private ChatJobRepository repository;
+    private static final UUID ATTEMPT = UUID.randomUUID();
+    @BeforeEach void databaseClock() {
+        lenient().when(repository.databaseNow()).thenReturn(LocalDateTime.now());
+    }
 
     @ParameterizedTest
     @EnumSource(value = ChatJobStatus.class, names = {"COMPLETED", "FAILED"})
@@ -51,28 +56,28 @@ class ChatJobServiceFailureCallbackReproductionTest {
         var before = mapper.valueToTree(job);
         ChatJobService service = new ChatJobService(repository, mapper, "http://unused.test");
         for (int i = 0; i < 2; i++) {
-            service.markFailed(id, "late error");
-            service.markCompleted(id, new CompletedChatJobRequest("late answer"));
+            service.markFailed(id, "late error", ATTEMPT);
+            service.markCompleted(id, new CompletedChatJobRequest("late answer", ATTEMPT));
             service.savePrepared(id, new PreparedChatJobRequest("late context", "[]"));
             service.markWaiting(id);
         }
         assertEquals(before, mapper.valueToTree(job));
         verify(repository, times(2)).failIfStatusIn(eq(id),
-                eq(Set.of(ChatJobStatus.PREPARING, ChatJobStatus.WAITING, ChatJobStatus.PROCESSING)),
-                eq("late error"), any(LocalDateTime.class));
+                eq(Set.of(ChatJobStatus.PROCESSING)),
+                eq("late error"), any(LocalDateTime.class), eq(ATTEMPT));
         verify(repository, never()).save(any());
     }
 
     @Test
     void processingJobTransitionsToFailed() {
         UUID id = UUID.randomUUID();
-        when(repository.failIfStatusIn(eq(id), anyCollection(), eq("error"), any()))
+        when(repository.failIfStatusIn(eq(id), anyCollection(), eq("error"), any(), eq(ATTEMPT)))
                 .thenReturn(1);
         ChatJobService service = new ChatJobService(repository, new ObjectMapper(), "http://unused.test");
-        service.markFailed(id, "error");
+        service.markFailed(id, "error", ATTEMPT);
         verify(repository).failIfStatusIn(eq(id),
-                eq(Set.of(ChatJobStatus.PREPARING, ChatJobStatus.WAITING, ChatJobStatus.PROCESSING)),
-                eq("error"), any(LocalDateTime.class));
+                eq(Set.of(ChatJobStatus.PROCESSING)),
+                eq("error"), any(LocalDateTime.class), eq(ATTEMPT));
         // Actual persistence for each starting state is covered by the PostgreSQL tests.
         verify(repository, never()).findByJobId(any());
         verify(repository, never()).save(any());
@@ -83,9 +88,9 @@ class ChatJobServiceFailureCallbackReproductionTest {
         UUID id = UUID.randomUUID();
         when(repository.findByJobId(id)).thenReturn(Optional.empty());
         ChatJobService service = new ChatJobService(repository, new ObjectMapper(), "http://unused.test");
-        List<Consumer<UUID>> calls = List.of(service::markWaiting, service::markProcessing,
-                key -> service.markCompleted(key, new CompletedChatJobRequest("answer")),
-                key -> service.markFailed(key, "error"),
+        List<Consumer<UUID>> calls = List.of(service::markWaiting, key -> service.markProcessing(key, ATTEMPT),
+                key -> service.markCompleted(key, new CompletedChatJobRequest("answer", ATTEMPT)),
+                key -> service.markFailed(key, "error", ATTEMPT),
                 key -> service.savePrepared(key, new PreparedChatJobRequest("context", "[]")));
         for (Consumer<UUID> call : calls) {
             BaseException error = assertThrows(BaseException.class, () -> call.accept(id));
@@ -100,12 +105,12 @@ class ChatJobServiceFailureCallbackReproductionTest {
         when(repository.findByJobId(id)).thenReturn(Optional.of(ChatJob.builder().jobId(id).status(status).build()));
         ChatJobService service = new ChatJobService(repository, new ObjectMapper(), "http://unused.test");
         assertEquals(INVALID_CHAT_JOB_STATUS,
-                assertThrows(BaseException.class, () -> service.markProcessing(id)).getExceptionEnum());
+                assertThrows(BaseException.class, () -> service.markProcessing(id, ATTEMPT)).getExceptionEnum());
         if (status == ChatJobStatus.WAITING || status == ChatJobStatus.PROCESSING) {
             assertThrows(BaseException.class, () -> service.savePrepared(id, new PreparedChatJobRequest("c", "[]")));
         }
         if (status == ChatJobStatus.PREPARING || status == ChatJobStatus.WAITING) {
-            assertThrows(BaseException.class, () -> service.markCompleted(id, new CompletedChatJobRequest("a")));
+            assertThrows(BaseException.class, () -> service.markCompleted(id, new CompletedChatJobRequest("a", ATTEMPT)));
         }
         assertDoesNotThrow(() -> service.markWaiting(id));
     }
@@ -113,12 +118,14 @@ class ChatJobServiceFailureCallbackReproductionTest {
     @Test
     void successfulClaimAndCompletionUseConditionalUpdates() {
         UUID id = UUID.randomUUID();
-        when(repository.processingIfWaiting(eq(id), any())).thenReturn(1);
-        when(repository.completeIfProcessing(eq(id), eq("answer"), any())).thenReturn(1);
+        when(repository.processingIfWaiting(eq(id), any(), eq(ATTEMPT), any(), eq(3))).thenReturn(1);
+        when(repository.completeIfProcessing(eq(id), eq("answer"), any(), eq(ATTEMPT))).thenReturn(1);
         ChatJobService service = new ChatJobService(repository, new ObjectMapper(), "http://unused.test");
-        service.markProcessing(id);
-        service.markCompleted(id, new CompletedChatJobRequest("answer"));
-        verify(repository, never()).findByJobId(any());
+        when(repository.findByJobId(id)).thenReturn(Optional.of(ChatJob.builder().jobId(id)
+                .status(ChatJobStatus.PROCESSING).attemptId(ATTEMPT).build()));
+        service.markProcessing(id, ATTEMPT);
+        service.markCompleted(id, new CompletedChatJobRequest("answer", ATTEMPT));
+        verify(repository).findByJobId(id);
     }
 
     @Test
@@ -130,8 +137,18 @@ class ChatJobServiceFailureCallbackReproductionTest {
         ReflectionTestUtils.setField(service, "restClient", builder.build());
         assertThrows(ResponseStatusException.class, () -> service.create(new ChatJobCreateRequest("question", 5)));
         verify(repository).failIfStatusIn(any(UUID.class), eq(Set.of(ChatJobStatus.PREPARING)),
-                anyString(), any(LocalDateTime.class));
+                anyString(), any(LocalDateTime.class), isNull());
         verify(repository, never()).save(any());
         server.verify();
+    }
+
+    @Test void internalLeaseTimestampSerializesWithoutGlobalJavaTimeModule() throws Exception {
+        ChatJob job = ChatJob.builder().jobId(UUID.randomUUID()).status(ChatJobStatus.PROCESSING)
+                .attemptId(ATTEMPT).leaseExpiresAt(LocalDateTime.of(2026, 11, 2, 1, 0)).build();
+        ObjectMapper plainMapper = new ObjectMapper();
+        String json = plainMapper.writeValueAsString(
+                lawpal.lawpal.domain.chat.dto.response.InternalChatJobResponse.from(job));
+        assertEquals("2026-11-02T01:00Z", plainMapper.readTree(json).get("leaseExpiresAt").asText());
+        assertEquals(ATTEMPT.toString(), plainMapper.readTree(json).get("attemptId").asText());
     }
 }

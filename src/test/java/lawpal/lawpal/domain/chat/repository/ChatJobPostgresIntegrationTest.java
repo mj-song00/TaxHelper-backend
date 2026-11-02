@@ -35,6 +35,7 @@ class ChatJobPostgresIntegrationTest {
     static ChatJobRepository repository;
     static ChatJobService service;
     static final ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+    static final UUID ATTEMPT = UUID.randomUUID();
     static final LocalDateTime NOW = LocalDateTime.now().truncatedTo(ChronoUnit.MICROS);
 
     @Configuration
@@ -78,7 +79,7 @@ class ChatJobPostgresIntegrationTest {
 
     private UUID seed(ChatJobStatus status) {
         ChatJob job = ChatJob.builder().jobId(UUID.randomUUID()).question("question").topK(5)
-                .status(status).context("original context").sources("[]")
+                .status(status).attemptId(ATTEMPT).leaseExpiresAt(NOW.plusDays(1)).context("original context").sources("[]")
                 .answer(status == COMPLETED ? "original answer" : null)
                 .errorMessage(status == FAILED ? "original error" : null)
                 .processingStartedAt(status == PROCESSING || status == COMPLETED || status == FAILED ? NOW : null)
@@ -89,9 +90,11 @@ class ChatJobPostgresIntegrationTest {
     @Test void conditionalUpdatesRespectStateMatrix() {
         List<BiFunction<UUID, LocalDateTime, Integer>> updates = List.of(
                 (id, now) -> repository.prepareIfPreparing(id, "new context", "[1]", now),
-                repository::waitingIfPreparing, repository::processingIfWaiting,
-                (id, now) -> repository.completeIfProcessing(id, "new answer", now),
-                (id, now) -> repository.failIfStatusIn(id, Set.of(PREPARING, WAITING, PROCESSING), "new error", now));
+                repository::waitingIfPreparing,
+                (id, now) -> repository.processingIfWaiting(id, now, ATTEMPT, now.plusSeconds(90), 3),
+                (id, now) -> repository.completeIfProcessing(id, "new answer", now, ATTEMPT),
+                (id, now) -> repository.failIfStatusIn(id, Set.of(PREPARING, WAITING, PROCESSING), "new error", now,
+                        repository.findByJobId(id).orElseThrow().getStatus() == PROCESSING ? ATTEMPT : null));
         List<Set<ChatJobStatus>> allowed = List.of(Set.of(PREPARING), Set.of(PREPARING),
                 Set.of(WAITING), Set.of(PROCESSING), Set.of(PREPARING, WAITING, PROCESSING));
         List<ChatJobStatus> targets = List.of(PREPARING, WAITING, PROCESSING, COMPLETED, FAILED);
@@ -116,25 +119,25 @@ class ChatJobPostgresIntegrationTest {
             UUID id = seed(start);
             var before = mapper.valueToTree(repository.findByJobId(id).orElseThrow());
             assertEquals(start == PREPARING ? 1 : 0,
-                    repository.failIfStatusIn(id, Set.of(PREPARING), "registration error", NOW.plusSeconds(1)));
+                    repository.failIfStatusIn(id, Set.of(PREPARING), "registration error", NOW.plusSeconds(1), null));
             if (start != PREPARING) assertEquals(before, mapper.valueToTree(repository.findByJobId(id).orElseThrow()));
         }
     }
 
     @Test void completedThenFailedAndDuplicatesPreserveEveryField() {
         UUID completed = seed(PROCESSING);
-        service.markCompleted(completed, new CompletedChatJobRequest("first answer"));
+        service.markCompleted(completed, new CompletedChatJobRequest("first answer", ATTEMPT));
         UUID failed = seed(PROCESSING);
-        service.markFailed(failed, "first error");
+        service.markFailed(failed, "first error", ATTEMPT);
         for (UUID id : List.of(completed, failed)) {
             var before = mapper.valueToTree(repository.findByJobId(id).orElseThrow());
             for (int repeat = 0; repeat < 2; repeat++) {
-                service.markFailed(id, "late error");
-                service.markCompleted(id, new CompletedChatJobRequest("late answer"));
+                service.markFailed(id, "late error", ATTEMPT);
+                service.markCompleted(id, new CompletedChatJobRequest("late answer", ATTEMPT));
                 service.markWaiting(id);
                 service.savePrepared(id, new PreparedChatJobRequest("late context", "[2]"));
                 // Even an erroneous caller supplying terminal states cannot bypass the query guard.
-                assertEquals(0, repository.failIfStatusIn(id, EnumSet.allOf(ChatJobStatus.class), "bad", NOW.plusDays(1)));
+                assertEquals(0, repository.failIfStatusIn(id, EnumSet.allOf(ChatJobStatus.class), "bad", NOW.plusDays(1), ATTEMPT));
                 assertEquals(before, mapper.valueToTree(repository.findByJobId(id).orElseThrow()));
             }
         }
@@ -147,7 +150,7 @@ class ChatJobPostgresIntegrationTest {
         Callable<Integer> claim = () -> {
             ready.countDown();
             if (!start.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("start gate timeout");
-            return repository.processingIfWaiting(id, NOW.plusSeconds(1));
+            return repository.processingIfWaiting(id, NOW.plusSeconds(1), UUID.randomUUID(), NOW.plusMinutes(2), 3);
         };
         try {
             Future<Integer> first = pool.submit(claim), second = pool.submit(claim);
@@ -166,12 +169,12 @@ class ChatJobPostgresIntegrationTest {
             Future<Integer> completed = pool.submit(() -> {
                 ready.countDown();
                 if (!start.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("start gate timeout");
-                return repository.completeIfProcessing(id, "winning answer", NOW.plusSeconds(1));
+                return repository.completeIfProcessing(id, "winning answer", NOW.plusSeconds(1), ATTEMPT);
             });
             Future<Integer> failed = pool.submit(() -> {
                 ready.countDown();
                 if (!start.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("start gate timeout");
-                return repository.failIfStatusIn(id, Set.of(PROCESSING), "winning error", NOW.plusSeconds(2));
+                return repository.failIfStatusIn(id, Set.of(PROCESSING), "winning error", NOW.plusSeconds(2), ATTEMPT);
             });
             assertTrue(ready.await(5, TimeUnit.SECONDS));
             start.countDown();
@@ -183,9 +186,117 @@ class ChatJobPostgresIntegrationTest {
             assertEquals(success == 1 ? null : "winning error", winner.getErrorMessage());
             assertEquals(NOW.plusSeconds(success == 1 ? 1 : 2), winner.getCompletedAt());
             var snapshot = mapper.valueToTree(winner);
-            service.markFailed(id, "late error");
-            service.markCompleted(id, new CompletedChatJobRequest("late answer"));
+            service.markFailed(id, "late error", ATTEMPT);
+            service.markCompleted(id, new CompletedChatJobRequest("late answer", ATTEMPT));
             assertEquals(snapshot, mapper.valueToTree(repository.findByJobId(id).orElseThrow()));
         } finally { start.countDown(); pool.shutdownNow(); assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS)); }
+    }
+
+    @Test void foreignAndExpiredAttemptsCannotFinalizeOrRenew() throws Exception {
+        UUID id = seed(PROCESSING);
+        UUID foreign = UUID.randomUUID();
+        var before = mapper.valueToTree(repository.findByJobId(id).orElseThrow());
+        assertThrows(RuntimeException.class, () -> service.markCompleted(id, new CompletedChatJobRequest("stale", foreign)));
+        assertThrows(RuntimeException.class, () -> service.markFailed(id, "stale", foreign));
+        assertThrows(RuntimeException.class, () -> service.markFailed(id, "legacy", null));
+        assertThrows(RuntimeException.class, () -> service.heartbeat(id, foreign));
+        assertEquals(before, mapper.valueToTree(repository.findByJobId(id).orElseThrow()));
+        try (var connection = context.getBean(DataSource.class).getConnection();
+             var statement = connection.prepareStatement("update chat_jobs set leaseexpiresat = ? where jobid = ?")) {
+            statement.setObject(1, repository.databaseNow().minusSeconds(1));
+            statement.setObject(2, id);
+            assertEquals(1, statement.executeUpdate());
+        }
+        assertThrows(RuntimeException.class, () -> service.markCompleted(id, new CompletedChatJobRequest("expired", ATTEMPT)));
+        assertThrows(RuntimeException.class, () -> service.markFailed(id, "expired", ATTEMPT));
+        assertThrows(RuntimeException.class, () -> service.heartbeat(id, ATTEMPT));
+        assertEquals(PROCESSING, repository.findByJobId(id).orElseThrow().getStatus());
+    }
+
+    @Test void repeatedClaimIsIdempotentAndHeartbeatExtendsLease() {
+        UUID id = seed(WAITING);
+        UUID attempt = UUID.randomUUID();
+        var first = service.markProcessing(id, attempt);
+        var retry = service.markProcessing(id, attempt);
+        assertEquals(1, retry.attemptCount());
+        assertEquals(first.leaseExpiresAt(), retry.leaseExpiresAt());
+        service.heartbeat(id, attempt);
+        assertFalse(repository.findByJobId(id).orElseThrow().getLeaseExpiresAt().isBefore(java.time.OffsetDateTime.parse(first.leaseExpiresAt()).toLocalDateTime()));
+        assertThrows(RuntimeException.class, () -> service.markProcessing(id, UUID.randomUUID()));
+        service.markCompleted(id, new CompletedChatJobRequest("answer", attempt));
+        assertEquals(COMPLETED, repository.findByJobId(id).orElseThrow().getStatus());
+    }
+
+    private void expire(UUID id) throws Exception {
+        try (var connection = context.getBean(DataSource.class).getConnection();
+             var statement = connection.prepareStatement("update chat_jobs set leaseexpiresat = ? where jobid = ?")) {
+            statement.setObject(1, repository.databaseNow().minusSeconds(1));
+            statement.setObject(2, id);
+            assertEquals(1, statement.executeUpdate());
+        }
+    }
+
+    @Test void recoveredAttemptRejectsLateCallbacksFromPreviousOwner() throws Exception {
+        UUID id = seed(WAITING), old = UUID.randomUUID(), current = UUID.randomUUID();
+        service.markProcessing(id, old);
+        expire(id);
+        assertTrue(service.recover(0, 100).jobIds().contains(id));
+        service.markProcessing(id, current);
+        var before = mapper.valueToTree(repository.findByJobId(id).orElseThrow());
+        assertThrows(RuntimeException.class, () -> service.markCompleted(id, new CompletedChatJobRequest("stale", old)));
+        assertThrows(RuntimeException.class, () -> service.markFailed(id, "stale", old));
+        assertThrows(RuntimeException.class, () -> service.heartbeat(id, old));
+        assertEquals(before, mapper.valueToTree(repository.findByJobId(id).orElseThrow()));
+        service.markCompleted(id, new CompletedChatJobRequest("current answer", current));
+        assertEquals("current answer", repository.findByJobId(id).orElseThrow().getAnswer());
+        assertEquals(2, repository.findByJobId(id).orElseThrow().getAttemptCount());
+    }
+
+    @Test void maximumAttemptsBecomeFailedAndPreserveTerminalState() throws Exception {
+        UUID id = seed(WAITING);
+        for (int i = 1; i <= 3; i++) {
+            service.markProcessing(id, UUID.randomUUID());
+            expire(id);
+            var recovered = service.recover(0, 100);
+            assertEquals(i < 3, recovered.jobIds().contains(id));
+        }
+        ChatJob failed = repository.findByJobId(id).orElseThrow();
+        assertEquals(FAILED, failed.getStatus());
+        assertEquals(3, failed.getAttemptCount());
+        var snapshot = mapper.valueToTree(failed);
+        assertThrows(RuntimeException.class, () -> service.markProcessing(id, UUID.randomUUID()));
+        service.markCompleted(id, new CompletedChatJobRequest("late", failed.getAttemptId()));
+        service.markFailed(id, "late", failed.getAttemptId());
+        service.recover(0, 100);
+        assertEquals(snapshot, mapper.valueToTree(repository.findByJobId(id).orElseThrow()));
+    }
+
+    @Test void lostPublicationIsRetriedButLiveJobsAndTerminalJobsAreUntouched() throws Exception {
+        UUID waiting = seed(WAITING), live = seed(PROCESSING), completed = seed(COMPLETED), failed = seed(FAILED);
+        // seed() supplies a future lease even for WAITING; make it dispatchable.
+        expire(waiting);
+        var snapshots = List.of(live, completed, failed).stream()
+                .map(id -> mapper.valueToTree(repository.findByJobId(id).orElseThrow())).toList();
+        assertEquals(List.of(waiting), service.recover(0, 100).jobIds());
+        assertTrue(service.recover(0, 100).jobIds().isEmpty());
+        expire(waiting); // Simulate the redispatch deadline after a publish/response loss.
+        assertEquals(List.of(waiting), service.recover(0, 100).jobIds());
+        assertEquals(snapshots, List.of(live, completed, failed).stream()
+                .map(id -> mapper.valueToTree(repository.findByJobId(id).orElseThrow())).toList());
+    }
+
+    @Test void concurrentRecoveryLoopsScheduleOnlyOnePublication() throws Exception {
+        UUID id = seed(PROCESSING);
+        expire(id);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch start = new CountDownLatch(1);
+        Callable<Integer> recover = () -> { start.await(); return service.recover(0, 100).jobIds().size(); };
+        try {
+            Future<Integer> a = pool.submit(recover), b = pool.submit(recover);
+            start.countDown();
+            assertEquals(1, a.get(10, TimeUnit.SECONDS) + b.get(10, TimeUnit.SECONDS));
+            assertEquals(WAITING, repository.findByJobId(id).orElseThrow().getStatus());
+            assertNull(repository.findByJobId(id).orElseThrow().getAttemptId());
+        } finally { start.countDown(); pool.shutdownNow(); }
     }
 }
