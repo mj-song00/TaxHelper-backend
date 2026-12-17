@@ -11,24 +11,27 @@ TaxHelper는 국가법령정보센터의 법령 및 판례 데이터를 수집·
     ↓
 FastAPI AI Service
 - 질문 분석 및 검색 조건 생성
-- 검색 결과 재정렬 및 컨텍스트 구성
     ↓
 Spring Boot Backend
-- 법령·판례 검색
-- 작업 정보와 검색 근거 저장
+- PostgreSQL 법령·판례 검색
+    ↓
+FastAPI AI Service
+- 검색 결과 재정렬
+- LLM 컨텍스트 구성
+- 작업 등록 및 메시지 발행
     ↓
 RabbitMQ
-- job_id 기반 LLM 작업 대기
     ↓
 FastAPI Worker
-- 작업 상태를 PROCESSING으로 변경
-- Ollama 기반 답변 생성
     ↓
-Spring Boot Backend, PostgreSQL
-- 답변과 완료 상태 저장
+Spring Boot Backend, 
+- 작업 선점과 상태관리
     ↓
-사용자
-- 작업 상태 및 결과 조회
+Ollama
+- 답변 생성
+  ↓    
+Spring Boot Backend · PostgreSQL
+- 답변 및 완료 상태 저장
 ```
 
 # 3. 주요 기능
@@ -42,14 +45,23 @@ Spring Boot Backend, PostgreSQL
 - FastAPI AI Service에 검색 근거 제공
 - 질의응답 작업과 검색 근거 저장
 - `PREPARING →  WAITING → PROCESSING → COMPLETED/FAILED`작업 상태 관리
-  
-## 개발 예정
-- 검색결과 평가 기능
-- Worker 장애 시 재처리와 중복 처리 방지 검증
-- 서비스 배포 
+- `attemptId`, `lease`, `heartbeat` 기반 작업 실행 권한 및 상태 관리
+- DB 조건부 UPDATE를 통한 작업 선점 및 중복 상태 변경 방지
+- Worker 비정상 종료 후 만료된 작업의 복구 및 재발행
+- 이전 실행 회차의 완료·실패·heartbeat 요청 차단
+- 누락된 현행 법령 8건 추가 수집 및 저장
+- 기존 판례 12,105건의 상세 본문 수집 및 저장
 
-## 개발 상태
-> 핵심 기능 구현과 동시 요청 처리 구조 개선을 완료했으며, 추가 기능 개발은 보류 중입니다.
+## 법령, 판례 수집 결과
+데이터 수집 현황 (2026. 12. 13)
+|구분| 처리 결과|
+|-|-|
+|현행 법령|누락 법령 8건 추가, 총 427건|
+|판례| 기존 12,105건의 상세 본분 저장 완료|
+|법령 상세 데이터|추가 법령의 조문 1,871, 부칙 551건 개정문 8건 확인|
+
+판례 상세 본문 수집 과정에서는 문자열 컬럼 길이 초과로 데이터 저장에 실패했던 문제를 조사했습니다. 현재 본문 관련 컬럼 5개는 TEXT 타입으로 구성되어 있으며, 상세 본문 저장 후 기존 데이터의 보존 여부를 검증했습니다.
+데이터 추가 수집 및 저장은 완료했으나, 전체 질의응답 경로에서 추가 데이터가 검색 및 답변에 미치는 영향은 별도로 평가해야 합니다.
 
 # 4. 실행 방법
 ## 구성 요소 
@@ -59,7 +71,7 @@ Spring Boot Backend, PostgreSQL
 - Spring Boot Backend
 - FastAPI AI Service
 - Ollama 0.30.7
-- LLM Model: `qwen3:4b`(`Q4_K_M`)
+- LLM Model: `qwen3:4b-instruct-2507-q4_K_M`
 
 > Spring Boot Backend는 단독으로 회원가입, 로그인, 법령,판례 수집 및 검색 API를 실행할 수 있습니다.
 사용자 질문 분석부터 LLM답변 생성까지 전체 질의응답 기능을 실행하려면 FastAPI AI Service와 RabbitMQ, Worker, Ollama가 추가로 필요합니다.
@@ -99,7 +111,7 @@ JWT_SECRET_KEY=your_jwt_secret_key
 - [FastAPI AI Service](https://github.com/mj-song00/taxhelper-ai-service)
 
 ### Spring Boot 실행
-./gradlew bootRun
+`./gradlew bootRun`
 
 # 5. 기술 스택
 ### Backend
@@ -140,7 +152,7 @@ Ollama는 로컬 환경에서 여러 요청을 동시에 실행할 때 각 요�
 
 Worker수와 `frefetch_count`를 각각 1로 유지하고 RabbitMQ가 대기 요청을 보관하도록 구성했습니다.
 HTTP 요청은 검색과 작업 등록까지만 수행하고, Worker가 job_id를 받아 Ollama를 호출한 뒤 답변과 상태를 PostgreSQL에 저장합니다.
-이를 통해 LLM 처리량을 무리하게 높이지 않으면서 HTTP 타임아웃과 LLM
+이를 통해 LLM 처리량을 무리하게 높이지 않으면서 HTTP 타임아웃과 LLM 실행을 분리하여 장시간 실행되는 작업도 HTTP 타임아웃 없이 처리하도록 변경했습니다.
 
 # 9. 트러블 슈팅 
 > Spring Boot 검색 API부터 FastAPI·Ollama 답변 생성까지 전체 RAG 파이프라인을 기준으로 분석했습니다.
@@ -196,7 +208,30 @@ HTTP 요청은 검색과 작업 등록까지만 수행하고, Worker가 job_id�
 <img width="1113" height="61" alt="image" src="https://github.com/user-attachments/assets/7da5c354-db3f-454c-a0e1-b494ec2f5c50" />
 > 동일한 로컬 개발 환경에서 측정했으며, 질문과 서버·모델 상태에 따라 응답 시간은 달라질 수 있습니다.
 
-## 2. 동시 요청 타임아웃을 비동기 작업 구조로 개선
+## 2. Worker 비정상 종료로 인한 작업 상태 잔류 해결 
+
+#### 문제 
+Worker가 LLM 작성중 비정상 적으로  종료되면 작업이 PROCESSING 상태에 남아 재처리되지 않는 문제가 있었습니다.
+또한 메시지가 중복 전달되거나 이전 Worker의 처리가 뒤늦게 완료될 경우 작업 상태가 잘못 변경될 가능성이 있었습니다.
+
+#### 원인
+RabbitMQ의 메시지 전달 여부와 PostgreSQL에 저장된 작업 상태가 별도로 관리되기 때문에, Worker가 종료되더라도 DB의 PROCESSING 상태가 자동으로 복구되지는 않았습니다.
+
+#### 해결 
+- lease를 이용해 작업 실행 권한에 유효기간 부여
+- heartbeat로 작업 처리 중 lease 갱신
+- attemptId로 작업 실행 회차 구분
+- DB 조건부 UPDATE를 이용한 작업 선점
+- lease 만료 시 작업 복구 및 메시지 재발행
+- 현재 실행 회차와 일치하지 않는 완료·실패·heartbeat 요청 차단
+
+#### 결과
+Worker 비정상 종료와 메시지 중복 전달 등을 포함한 장애 복구 시나리오 13개를 검증했습니다.
+이전 실행 회차의 Worker가 뒤늦게 상태 변경을 요청하더라도 현재 작업 상태를 덮어쓰지 않도록 제한했습니다.
+
+단, 장애 상황에서는 LLM 추론 자체가 다시 실행될 수 있으므로 정확히 한 번 실행되는 구조는 아닙니다.
+
+## 3. 동시 요청 타임아웃을 비동기 작업 구조로 개선
 
 #### 문제
 로컬 Ollama가 한 번에 여러 요청을 처리할 때 각 요청의 생성 시간이 증가했습니다.
@@ -227,14 +262,14 @@ HTTP 요청은 검색과 작업 등록까지만 수행하고, Worker가 job_id�
 - Worker가 처리한 두 작업의 Ollama 소요시간 : 각 156초, 153초
 
 전체 LLM 처리시간이 단축된 것은 아니지만, 180초를 넘는 작업도 HTTP 타임아웃 없이 큐에서 대기한 뒤 완료되었습니다.
-두 작업 모두 PostgreSQL에 `COMPLETE` 상태와 답변이 저장되고 ack된것을 확인하였습니다.
+두 작업 모두 PostgreSQL에 `COMPLETED` 상태와 답변이 저장되고 ack된것을 확인하였습니다.
 
 현재 로컬 환경에서는 Worker를 1개로 운영하므로 요청 수가 증가하면 큐 대기시간도 증가합니다. 
 RabbitMQ 재시도 큐, DLQ, Worker 장애 시 재전달 및 중복 처리 방지는 후속 개선 항목으로 남겨두었습니다.
 
 > 동일한 로컬 개발 환경에서 2VU로 측정했으며, 질문과 서버·모델 상태에 따라 처리시간은 달라질 수 있습니다.
 
-## 3. 배열과 단일 객체가 혼재하는 API 응답 처리
+## 4. 배열과 단일 객체가 혼재하는 API 응답 처리
 
 #### 문제
 동일한 API 필드가 데이터 개수에 따라 배열 또는 단일 객체 형태로 반환되어 역직렬화 오류가 발생했습니다.
