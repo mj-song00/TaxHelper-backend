@@ -10,6 +10,7 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.data.domain.Pageable;
 import org.springframework.test.web.servlet.MockMvc;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -70,6 +71,29 @@ class ChunkControllerIntegrationTest {
         );
         assertEquals(0, pageable.getValue().getPageNumber());
         assertEquals(30, pageable.getValue().getPageSize());
+
+        List<String> boundaryKeywords = new ArrayList<>();
+        for (int i = 1; i <= 24; i++) {
+            boundaryKeywords.add("한글 검색어 " + i);
+        }
+        boundaryKeywords.addAll(List.of("미등록경계특별법", "미등록추가특별법", "미등록보존특별법"));
+        String boundaryQuery = "부가가치세법 제12조 한글 검색어";
+        List<String> boundaryLawNames = List.of("부가가치세법", "부가가치세법 시행령");
+        for (int count : List.of(24, 25, 27)) {
+            List<String> expectedKeywords = boundaryKeywords.subList(0, count);
+            mockMvc.perform(get("/api/v1/chunks/law-chunks")
+                            .queryParam("page", "1")
+                            .queryParam("size", "30")
+                            .queryParam("keywords", expectedKeywords.toArray(new String[0]))
+                            .queryParam("query", boundaryQuery)
+                            .queryParam("lawNames", boundaryLawNames.toArray(new String[0])))
+                    .andExpect(status().isOk());
+            verify(chunkService).getChunks(
+                    org.mockito.ArgumentMatchers.eq(Pageable.ofSize(30)),
+                    org.mockito.ArgumentMatchers.eq(expectedKeywords),
+                    org.mockito.ArgumentMatchers.eq(boundaryQuery),
+                    org.mockito.ArgumentMatchers.eq(boundaryLawNames));
+        }
     }
 
     @Test

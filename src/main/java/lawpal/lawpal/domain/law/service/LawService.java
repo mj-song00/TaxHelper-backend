@@ -18,6 +18,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 @Service
@@ -41,7 +42,29 @@ public class LawService {
     private final DepartmentRepository departmentRepository;
     private final LawAmendmentRepository lawAmendmentRepository;
 
-    public void requestData(String query) {
+    public void requestData(String query, String lawId, String mst) {
+        boolean targeted = lawId != null || mst != null;
+        if (targeted) {
+            if (query == null || query.isBlank()
+                    || lawId == null || !lawId.matches("[0-9]+")
+                    || mst == null || !mst.matches("[0-9]+")) {
+                throw new BaseException(ExceptionEnum.INVALID_INPUT_VALUE);
+            }
+
+            List<Law> matches = lawRepository.findAll().stream()
+                    .filter(law -> lawId.equals(law.getLawId())
+                            || mst.equals(law.getLawSerialNumber()) || query.equals(law.getName()))
+                    .toList();
+            if (!matches.isEmpty()) {
+                if (matches.size() == 1 && lawId.equals(matches.get(0).getLawId())
+                        && mst.equals(matches.get(0).getLawSerialNumber())
+                        && query.equals(matches.get(0).getName())
+                        && "현행".equals(matches.get(0).getHistoryCode())) {
+                    return;
+                }
+                throw new BaseException(ExceptionEnum.DATA_INTEGRITY_VIOLATION);
+            }
+        }
 
         int page = 1;
         int numOfRows = 100;
@@ -82,6 +105,11 @@ public class LawService {
                 }
 
                 currentCount++;
+
+                if (targeted && !(lawId.equals(item.getLawId())
+                        && mst.equals(item.getMst()) && query.equals(item.getLawName()))) {
+                    continue;
+                }
 
                 if (lawRepository.existsByLawSerialNumber(item.getMst())) {
                     duplicateSkipCount++;
@@ -148,6 +176,11 @@ public class LawService {
                     }
                 }
 
+                if (targeted) {
+                    saveLawDetail(law);
+                    return;
+                }
+
                 savedCount++;
             }
 
@@ -160,6 +193,11 @@ public class LawService {
             page++;
         }
 
+        if (targeted) {
+            log.warn("요청한 현행 법령이 목록에 없음 lawId = {}, mst = {}", lawId, mst);
+            throw new BaseException(ExceptionEnum.API_MATCHING_FAILED);
+        }
+
         System.out.println("목록 저장 완료");
         System.out.println("전체 처리 항목 수 = " + totalItemCount);
         System.out.println("현행 항목 수 = " + currentCount);
@@ -169,8 +207,8 @@ public class LawService {
         System.out.println("공동부처 저장 개수 = " + jointMinistryCount);
     }
 
-    public void saveLawDetail() {
-        List<Law> laws = lawRepository.findAll();
+    public void saveLawDetail(Law newLaw) {
+        List<Law> laws = newLaw == null ? lawRepository.findAll() : List.of(newLaw);
 
         int index = 0;
         for (Law law : laws) {
@@ -184,6 +222,9 @@ public class LawService {
             LawDetailRequest detail = lawApiClient.fetchLawDetail(law.getLawId());
 
             if (detail == null || detail.get기본정보() == null) {
+                if (newLaw != null) {
+                    throw new BaseException(ExceptionEnum.API_MATCHING_FAILED);
+                }
                 log.warn("본문 저장 스킵 lawId = {}, mst = {}, name = {}",
                         law.getLawId(),
                         law.getLawSerialNumber(),
@@ -193,11 +234,28 @@ public class LawService {
 
             BasicInfo basicInfo = detail.get기본정보();
 
-            // 재수집 시 기존 하위 데이터를 남겨 중복시키지 않는다.
-            // LawArticle 삭제는 paragraph/subparagraph/item까지 cascade 된다.
-            lawArticleRepository.deleteAllByLaw_Id(law.getId());
-            lawSupplementRepository.deleteAllByLaw_Id(law.getId());
-            lawAmendmentRepository.deleteAllByLaw_Id(law.getId());
+            if (newLaw != null) {
+                // 상세 API의 ID는 현행 본문을 반환하므로 공포·시행 정보로 목록과 판본을 대조한다.
+                if (!law.getLawId().equals(basicInfo.getLawId())
+                        || !law.getName().equals(basicInfo.getNameKor())
+                        || !Objects.equals(law.getProclamationNumber(), basicInfo.getProclamationNo())
+                        || !Objects.equals(law.getProclamationDate(), basicInfo.getProclamationDate())
+                        || !Objects.equals(law.getEffectiveDate(), basicInfo.getEnforcementDate())
+                        || detail.get조문() == null || detail.get조문().getUnits() == null
+                        || detail.get조문().getUnits().stream().noneMatch(article ->
+                                "조문".equals(article.getArticleType()) && article.getContent() != null
+                                        && !article.getContent().isBlank())) {
+                    log.warn("법령 상세 판본 또는 조문 확인 실패 lawId = {}, mst = {}",
+                            law.getLawId(), law.getLawSerialNumber());
+                    throw new BaseException(ExceptionEnum.API_MATCHING_FAILED);
+                }
+            } else {
+                // 재수집 시 기존 하위 데이터를 남겨 중복시키지 않는다.
+                // LawArticle 삭제는 paragraph/subparagraph/item까지 cascade 된다.
+                lawArticleRepository.deleteAllByLaw_Id(law.getId());
+                lawSupplementRepository.deleteAllByLaw_Id(law.getId());
+                lawAmendmentRepository.deleteAllByLaw_Id(law.getId());
+            }
 
             Law updateLaw = Law.builder()
                     .id(law.getId())

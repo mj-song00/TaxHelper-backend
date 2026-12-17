@@ -12,6 +12,21 @@ import lombok.NoArgsConstructor;
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class PrecedentDetailRequest {
 
+    @JsonProperty("판례정보일련번호")
+    private String serialNumber;
+
+    @JsonProperty("사건번호")
+    private String caseNumber;
+
+    @JsonProperty("사건명")
+    private String caseName;
+
+    @JsonProperty("법원명")
+    private String courtName;
+
+    @JsonProperty("선고일자")
+    private String decisionDate;
+
     @JsonProperty("판시사항")
     private String 판시사항;
 
